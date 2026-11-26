@@ -4,10 +4,12 @@
 //! hash at runtime. Instead every wire type derives a fingerprint describing its
 //! bincode representation (see [`Layout`]).
 //!
-//! A type's fingerprint is a fold of its own name and the fingerprints of its
-//! field types, so composite types recurse automatically: a change to any nested
-//! type propagates to every type that contains it. Everything is computed in
-//! `const` context, so the fingerprint is baked into the binary.
+//! A type's fingerprint is a fold of the fingerprints of its field types (and,
+//! for enums, each variant's positional index), so composite types recurse
+//! automatically: a change to any nested type propagates to every type that
+//! contains it. Type and field identifiers are never folded in, so renaming a
+//! type, struct, or variant does not change its fingerprint. Everything is
+//! computed in `const` context, so the fingerprint is baked into the binary.
 
 /// A stable fingerprint of a type's bincode representation.
 ///
@@ -24,9 +26,23 @@ pub trait Layout {
 pub struct TypeHash(pub u64);
 
 impl TypeHash {
+    /// The fingerprint of a zero-byte encoding (e.g. a unit struct).
+    ///
+    /// A field-less type contributes no fields to its container's layout, so it
+    /// folds as this fixed sentinel rather than as an arbitrary value.
+    pub const EMPTY: TypeHash = Self(0);
+
     /// Computes the fingerprint of a canonical layout string.
     pub const fn of(layout: &str) -> Self {
         Self(xxh64(layout.as_bytes(), XXH64_SEED))
+    }
+
+    /// Computes the fingerprint of a positional `u32` tag.
+    ///
+    /// Used to fold an enum variant's index, which bincode writes as a `u32`
+    /// before the variant's fields.
+    pub const fn of_u32(value: u32) -> Self {
+        Self(xxh64(&value.to_le_bytes(), XXH64_SEED))
     }
 
     /// Folds another fingerprint into this one, producing a new fingerprint.
@@ -234,31 +250,42 @@ layout_primitive! {
 }
 
 impl<T: Layout> Layout for Option<T> {
+    // bincode tags an `Option` with a leading `u8` (0 = None, 1 = Some) before
+    // the value; the tag distinguishes it from a bare `T`.
     const TYPE_HASH: TypeHash = TypeHash::of("Option").combine(T::TYPE_HASH);
 }
 
 impl<T: Layout> Layout for Vec<T> {
+    // A `Vec` is a length prefix followed by the elements, distinct from a bare
+    // element or a fixed array.
     const TYPE_HASH: TypeHash = TypeHash::of("Vec").combine(T::TYPE_HASH);
 }
 
 impl<T: Layout + ?Sized> Layout for Box<T> {
-    const TYPE_HASH: TypeHash = TypeHash::of("Box").combine(T::TYPE_HASH);
+    // bincode encodes a `Box<T>` exactly as `T`, so they share a fingerprint.
+    const TYPE_HASH: TypeHash = T::TYPE_HASH;
 }
 
 impl<T: Layout, const N: usize> Layout for [T; N] {
+    // A fixed array is the elements with no length prefix, distinct from a `Vec`.
     const TYPE_HASH: TypeHash = TypeHash::of("Array").combine(T::TYPE_HASH);
 }
 
 impl<A: Layout, B: Layout> Layout for (A, B) {
-    const TYPE_HASH: TypeHash = TypeHash::of("Tuple2")
+    // bincode encodes a tuple exactly like a struct with the same fields, so the
+    // fingerprint is just the fold of the element types in order.
+    const TYPE_HASH: TypeHash = TypeHash::EMPTY
         .combine(A::TYPE_HASH)
         .combine(B::TYPE_HASH);
 }
 
 impl<T: Layout, E: Layout> Layout for Result<T, E> {
-    const TYPE_HASH: TypeHash = TypeHash::of("Result")
-        .combine(T::TYPE_HASH)
-        .combine(E::TYPE_HASH);
+    // bincode encodes a `Result` as a two-variant enum: `u32` index 0 (`Ok`) or
+    // 1 (`Err`) followed by the payload. Fold it the same way the derive macro
+    // folds an enum, so a `Result` and an equivalent user enum share a hash.
+    const TYPE_HASH: TypeHash = TypeHash::EMPTY
+        .combine(TypeHash::of_u32(0).combine(T::TYPE_HASH))
+        .combine(TypeHash::of_u32(1).combine(E::TYPE_HASH));
 }
 
 #[cfg(test)]

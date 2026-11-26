@@ -1,33 +1,32 @@
 //! Derives a stable [`Layout`] fingerprint for a type.
 //!
-//! The generated `TYPE_HASH` folds the type's own name together with the
-//! `TYPE_HASH` of each field type, so composite types recurse automatically: a
-//! struct's fingerprint embeds the fingerprints of its fields, which embed
-//! theirs, all collapsed to a single `const` at compile time.
-//!
-//! The fold mirrors what bincode actually emits: struct fields are folded in
+//! The generated `TYPE_HASH` describes the type's bincode encoding, not its
+//! identifiers: two types that bincode can encode and decode interchangeably
+//! receive the same fingerprint, and any change to the encoded structure changes
+//! it. The fold mirrors what bincode actually emits — struct fields are folded in
 //! declaration order (field names are not included, since the wire is name-free),
-//! and enum variants are folded in declaration order because bincode encodes the
-//! variant index positionally.
+//! and enum variants are folded by their positional index (the `u32` tag bincode
+//! writes) followed by their fields. Type, struct, and variant names never enter
+//! the fingerprint, so renaming any of them leaves it unchanged.
 
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::{Data, DeriveInput, Fields, parse_macro_input};
 
+/// Automatically derive Layout trait, combining the type hashes of all field
+/// types (and, for enums, each variant's positional index).
 #[proc_macro_derive(Layout)]
 pub fn derive_layout(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     let name = &input.ident;
 
     let body = match &input.data {
-        Data::Struct(data) => body(&type_prefix(&input), &data.fields),
+        Data::Struct(data) => fields_fold(&data.fields),
         Data::Enum(data) => {
-            let type_name = name.to_string();
-            let mut fold = quote! { ::reprise_net::TypeHash::of(#type_name) };
-            for variant in &data.variants {
-                let vname = variant.ident.to_string();
-                let vhash = body(&quote! { #vname }, &variant.fields);
-                fold = quote! { #fold.combine(#vhash) };
+            let mut fold = quote! { ::reprise_net::TypeHash::EMPTY };
+            for (index, variant) in data.variants.iter().enumerate() {
+                let variant_fold = variant_fold(index, &variant.fields);
+                fold = quote! { #fold.combine(#variant_fold) };
             }
             fold
         }
@@ -259,18 +258,33 @@ fn expand_command_set(set: &CommandSet) -> proc_macro2::TokenStream {
     }
 }
 
-fn type_prefix(input: &DeriveInput) -> proc_macro2::TokenStream {
-    let name = input.ident.to_string();
-    quote! { #name }
+/// Builds the fingerprint fold for a struct's or tuple's fields.
+///
+/// The fold mirrors bincode's encoding of a struct exactly: the field values in
+/// declaration order, with no name, tag, or count. A unit (field-less) struct
+/// therefore folds to [`TypeHash::EMPTY`](::reprise_net::TypeHash), matching the
+/// zero-byte encoding of a unit struct.
+fn fields_fold(fields: &Fields) -> proc_macro2::TokenStream {
+    let mut fold = quote! { ::reprise_net::TypeHash::EMPTY };
+    for field in fields.iter() {
+        let ty = &field.ty;
+        fold = quote! {
+            #fold
+                .combine(<#ty as ::reprise_net::Layout>::TYPE_HASH)
+        };
+    }
+    fold
 }
 
-/// Builds the fingerprint fold for a set of fields, prefixed by a label (the
-/// struct or variant name).
+/// Builds the fingerprint fold for a single enum variant.
 ///
-/// Field names are deliberately not folded in: bincode encodes only the field
-/// values in declaration order, so a rename does not change the wire.
-fn body(prefix: &proc_macro2::TokenStream, fields: &Fields) -> proc_macro2::TokenStream {
-    let mut fold = quote! { ::reprise_net::TypeHash::of(#prefix) };
+/// bincode encodes an enum as a `u32` variant index followed by the variant's
+/// fields, so the fold starts with the index as a positional tag and then folds
+/// the field types. The index is positional (declaration order), matching
+/// bincode; variant names never enter the fingerprint.
+fn variant_fold(index: usize, fields: &Fields) -> proc_macro2::TokenStream {
+    let index = index as u32;
+    let mut fold = quote! { ::reprise_net::TypeHash::of_u32(#index) };
     for field in fields.iter() {
         let ty = &field.ty;
         fold = quote! {
