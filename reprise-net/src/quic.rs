@@ -44,24 +44,40 @@ pub fn cert_from_key(
 }
 
 /// A rustls verifier that accepts a peer only if its certificate's public key
-/// matches `expected_pubkey`. Used on both sides of the connection.
+/// matches one of `expected_pubkeys`. Used on both sides of the connection.
+///
+/// Holding a set (rather than a single key) lets a client accept several known
+/// server identities — e.g. a production key plus one or more local-dev keys —
+/// without recompiling to switch between them.
 #[derive(Debug)]
 pub struct PeerPublicKeyVerifier {
-    expected_pubkey: VerifyingKey,
+    expected_pubkeys: Vec<VerifyingKey>,
 }
 
 impl PeerPublicKeyVerifier {
+    /// Accepts exactly one expected public key.
     pub fn new(expected_pubkey: VerifyingKey) -> Self {
-        Self { expected_pubkey }
+        Self {
+            expected_pubkeys: vec![expected_pubkey],
+        }
+    }
+
+    /// Accepts a peer whose key matches any of `expected_pubkeys`.
+    pub fn any_of(expected_pubkeys: impl IntoIterator<Item = VerifyingKey>) -> Self {
+        Self {
+            expected_pubkeys: expected_pubkeys.into_iter().collect(),
+        }
     }
 }
 
-fn cert_matches(cert: &CertificateDer<'_>, expected: &VerifyingKey) -> bool {
+fn cert_matches_any(cert: &CertificateDer<'_>, expected: &[VerifyingKey]) -> bool {
     let Ok((_, x509)) = x509_parser::parse_x509_certificate(cert.as_ref()) else {
         return false;
     };
     let peer_pubkey_bytes = x509.tbs_certificate.subject_pki.subject_public_key.data;
-    peer_pubkey_bytes.as_ref() == expected.as_bytes()
+    expected
+        .iter()
+        .any(|key| peer_pubkey_bytes.as_ref() == key.as_bytes())
 }
 
 fn ring() -> &'static WebPkiSupportedAlgorithms {
@@ -90,7 +106,7 @@ impl ServerCertVerifier for PeerPublicKeyVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        if !cert_matches(end_entity, &self.expected_pubkey) {
+        if !cert_matches_any(end_entity, &self.expected_pubkeys) {
             return Err(rustls::Error::General("Peer public key mismatch!".into()));
         }
         Ok(ServerCertVerified::assertion())
@@ -134,7 +150,7 @@ impl ClientCertVerifier for PeerPublicKeyVerifier {
         _intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
-        if !cert_matches(end_entity, &self.expected_pubkey) {
+        if !cert_matches_any(end_entity, &self.expected_pubkeys) {
             return Err(rustls::Error::General("Peer public key mismatch!".into()));
         }
         Ok(ClientCertVerified::assertion())
@@ -166,6 +182,14 @@ impl ClientCertVerifier for PeerPublicKeyVerifier {
 /// Wraps a verifier in an `Arc`, the form rustls expects.
 pub fn peer_verifier(expected_pubkey: VerifyingKey) -> Arc<PeerPublicKeyVerifier> {
     Arc::new(PeerPublicKeyVerifier::new(expected_pubkey))
+}
+
+/// Wraps a multi-key verifier in an `Arc`. The peer is accepted if its key
+/// matches any of `expected_pubkeys`.
+pub fn peer_verifier_any(
+    expected_pubkeys: impl IntoIterator<Item = VerifyingKey>,
+) -> Arc<PeerPublicKeyVerifier> {
+    Arc::new(PeerPublicKeyVerifier::any_of(expected_pubkeys))
 }
 
 /// A client-cert verifier that accepts any certificate, so a listener can
