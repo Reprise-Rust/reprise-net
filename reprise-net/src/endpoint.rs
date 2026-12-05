@@ -89,6 +89,52 @@ impl Peer {
         Ok(endpoint)
     }
 
+    /// Builds a client (dialing) config that authenticates the server against
+    /// any of `expected_server_pubkeys`. Use this when a server may present one
+    /// of several known identities (e.g. a prod key plus a local-dev key).
+    pub fn client_config_any(
+        &self,
+        expected_server_pubkeys: impl IntoIterator<Item = [u8; 32]>,
+    ) -> Result<ClientConfig> {
+        let verifying: Vec<ed25519_dalek::VerifyingKey> = expected_server_pubkeys
+            .into_iter()
+            .map(|k| {
+                ed25519_dalek::VerifyingKey::from_bytes(&k)
+                    .map_err(|e| Error::Key(e.to_string()))
+            })
+            .collect::<Result<_>>()?;
+        let verifier = crate::quic::peer_verifier_any(verifying);
+
+        let rustls_config = quinn::rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_auth_cert(vec![self.cert.clone()], self.key.clone_key())
+            .map_err(|e| Error::Certificate(e.to_string()))?;
+
+        let quic_config = QuicClientConfig::try_from(rustls_config)
+            .map_err(|e| Error::Certificate(e.to_string()))?;
+        let mut config = ClientConfig::new(Arc::new(quic_config));
+        config.transport_config(shared_transport_config());
+        Ok(config)
+    }
+
+    /// Creates a dialing endpoint that authenticates the server against any of
+    /// `expected_server_pubkeys`.
+    pub fn dialing_endpoint_any(
+        &self,
+        expected_server_pubkeys: impl IntoIterator<Item = [u8; 32]>,
+    ) -> Result<Endpoint> {
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+        let mut endpoint = Endpoint::new(
+            EndpointConfig::default(),
+            None,
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )?;
+        endpoint.set_default_client_config(self.client_config_any(expected_server_pubkeys)?);
+        Ok(endpoint)
+    }
+
     /// Creates a listening endpoint bound to `addr`, accepting any client.
     pub fn listening_endpoint(&self, addr: std::net::SocketAddr) -> Result<Endpoint> {
         let socket = std::net::UdpSocket::bind(addr)?;
